@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -20,13 +23,46 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
+// defaultHeartbeatInterval is the default ping interval (seconds).
+const defaultHeartbeatInterval = 30
+
+// getHeartbeatInterval reads WS_HEARTBEAT_INTERVAL_SECS from the environment,
+// falling back to 30 seconds when unset or invalid.
+func getHeartbeatInterval() time.Duration {
+	secs := defaultHeartbeatInterval
+	if v := os.Getenv("WS_HEARTBEAT_INTERVAL_SECS"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			secs = parsed
+		}
+	}
+	return time.Duration(secs) * time.Second
+}
+
 type Client struct {
-	hub      *Hub
-	conn     *websocket.Conn
-	send     chan []byte
-	subs     map[types.Symbol]struct{}
-	remote   string
-	mu       sync.Mutex
+	hub       *Hub
+	conn      *websocket.Conn
+	send      chan []byte
+	subs      map[types.Symbol]struct{}
+	remote    string
+	mu        sync.Mutex
+
+	// heartbeat tracking
+	lastPongAt  time.Time
+	heartbeatMu sync.RWMutex
+}
+
+// LastPongAt returns the timestamp of the most recent pong received.
+func (c *Client) LastPongAt() time.Time {
+	c.heartbeatMu.RLock()
+	defer c.heartbeatMu.RUnlock()
+	return c.lastPongAt
+}
+
+// updatePong records that a pong frame was received from the client.
+func (c *Client) updatePong() {
+	c.heartbeatMu.Lock()
+	c.lastPongAt = time.Now()
+	c.heartbeatMu.Unlock()
 }
 
 type Hub struct {
@@ -36,14 +72,23 @@ type Hub struct {
 	broadcast  chan []byte
 	logger     *zap.Logger
 	mu         sync.RWMutex
+
+	// activeConnCount tracks the number of currently connected clients.
+	activeConnCount atomic.Int64
+}
+
+// ActiveConnections returns the current number of connected clients.
+func (h *Hub) ActiveConnections() int64 {
+	return h.activeConnCount.Load()
 }
 
 type Server struct {
-	hub    *Hub
-	engine *matching.MatchingEngine
-	logger *zap.Logger
-	port   int
-	srv    *http.Server
+	hub               *Hub
+	engine            *matching.MatchingEngine
+	logger            *zap.Logger
+	port              int
+	srv               *http.Server
+	heartbeatInterval time.Duration
 }
 
 func NewHub(logger *zap.Logger) *Hub {
@@ -62,10 +107,11 @@ func (h *Hub) Run() {
 		case client := <-h.register:
 			h.mu.Lock()
 			h.clients[client] = struct{}{}
+			h.activeConnCount.Add(1)
 			h.mu.Unlock()
 			h.logger.Info("client connected",
 				zap.String("remote", client.remote),
-				zap.Int("total", len(h.clients)),
+				zap.Int64("total", h.ActiveConnections()),
 			)
 
 		case client := <-h.unregister:
@@ -73,11 +119,12 @@ func (h *Hub) Run() {
 			if _, ok := h.clients[client]; ok {
 				delete(h.clients, client)
 				close(client.send)
+				h.activeConnCount.Add(-1)
 			}
 			h.mu.Unlock()
 			h.logger.Info("client disconnected",
 				zap.String("remote", client.remote),
-				zap.Int("total", len(h.clients)),
+				zap.Int64("total", h.ActiveConnections()),
 			)
 
 		case message := <-h.broadcast:
@@ -88,6 +135,7 @@ func (h *Hub) Run() {
 				default:
 					close(client.send)
 					delete(h.clients, client)
+					h.activeConnCount.Add(-1)
 				}
 			}
 			h.mu.RUnlock()
@@ -97,11 +145,17 @@ func (h *Hub) Run() {
 
 func NewServer(hub *Hub, engine *matching.MatchingEngine, logger *zap.Logger, port int) *Server {
 	return &Server{
-		hub:    hub,
-		engine: engine,
-		logger: logger,
-		port:   port,
+		hub:               hub,
+		engine:            engine,
+		logger:            logger,
+		port:              port,
+		heartbeatInterval: getHeartbeatInterval(),
 	}
+}
+
+// HeartbeatInterval returns the configured ping interval.
+func (s *Server) HeartbeatInterval() time.Duration {
+	return s.heartbeatInterval
 }
 
 func (s *Server) Start() error {
@@ -136,25 +190,27 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &Client{
-		hub:    s.hub,
-		conn:   conn,
-		send:   make(chan []byte, 256),
-		subs:   make(map[types.Symbol]struct{}),
-		remote: r.RemoteAddr,
+		hub:       s.hub,
+		conn:      conn,
+		send:      make(chan []byte, 256),
+		subs:      make(map[types.Symbol]struct{}),
+		remote:    r.RemoteAddr,
+		lastPongAt: time.Now(),
 	}
 
 	s.hub.register <- client
 
-	go client.writePump()
-	go client.readPump()
+	go client.writePump(s.heartbeatInterval, s.hub)
+	go client.readPump(s.heartbeatInterval)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":  "ok",
-		"service": "tent-market",
-		"time":    time.Now().Unix(),
+		"status":             "ok",
+		"service":            "tent-market",
+		"time":               time.Now().Unix(),
+		"active_connections": s.hub.ActiveConnections(),
 	})
 }
 
@@ -169,16 +225,19 @@ func (s *Server) handleGetDepth(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"message": "depth endpoint"})
 }
 
-func (c *Client) readPump() {
+func (c *Client) readPump(heartbeatInterval time.Duration) {
 	defer func() {
 		c.hub.unregister <- c
 		c.conn.Close()
 	}()
 
 	c.conn.SetReadLimit(65536)
-	c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	// Read deadline is two heartbeat intervals — if no pong in that window, the connection is stale.
+	readDeadline := heartbeatInterval * 2
+	c.conn.SetReadDeadline(time.Now().Add(readDeadline))
 	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		c.updatePong()
+		c.conn.SetReadDeadline(time.Now().Add(readDeadline))
 		return nil
 	})
 
@@ -194,17 +253,18 @@ func (c *Client) readPump() {
 		}
 
 		c.mu.Lock()
-
 		c.mu.Unlock()
 	}
 }
 
-func (c *Client) writePump() {
-	ticker := time.NewTicker(30 * time.Second)
+func (c *Client) writePump(heartbeatInterval time.Duration, hub *Hub) {
+	ticker := time.NewTicker(heartbeatInterval)
 	defer func() {
 		ticker.Stop()
 		c.conn.Close()
 	}()
+
+	idleTimeout := heartbeatInterval * 2
 
 	for {
 		select {
@@ -219,8 +279,20 @@ func (c *Client) writePump() {
 			}
 
 		case <-ticker.C:
+			// Check for stale connection: if last pong is older than two intervals, close.
 			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+			// If no pong received within two heartbeat intervals, disconnect the client.
+			sincePong := time.Since(c.LastPongAt())
+			if sincePong > idleTimeout {
+				c.hub.logger.Info("closing idle connection",
+					zap.String("remote", c.remote),
+					zap.Duration("since_pong", sincePong),
+				)
+				c.conn.WriteMessage(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "idle timeout"))
 				return
 			}
 		}
